@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+// Claude Code PreToolUse hook. Denies whole-file reads of large files (Read without a narrow limit,
+// or a bare/chained `cat|type|Get-Content X` in Bash/PowerShell) and points to the narrow-read path.
+// Contract: deny = stdout {"hookSpecificOutput":{permissionDecision:"deny",...}} + exit 0; allow = silent exit 0.
+// It also sums, per session_id, the read bytes returned to the main context; once the sum passes the
+// session ceiling, reads estimated above 4 KB are denied and exploration is steered to a subagent.
+// Narrow reads (Read limit<=200, sed -n of <=200 lines, grep) and Edit/Write stay allowed.
+// Every error fails open (allow): the hook must never lock the agent out.
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, join } from 'node:path';
+import {
+  MAX_FILE_BYTES, BLOCKLIST_BYTES, NARROW_LIMIT_LINES, SESSION_CEILING_BYTES, CEILING_WIDE_BYTES,
+  CEILING_NARROW_LINES, LOG_MAX_LINES, LOG_KEEP_LINES,
+  isBinaryFile, findBlocklistEntry, isNarrowRead, shellDumpFiles, normPath, sedRanges,
+} from './lib/read-guard.mjs';
+
+const STATE = process.env.READ_GUARD_STATE_DIR || join(tmpdir(), 'claude-read-guard');
+const MAX = (Number(process.env.READ_GUARD_MAX_KB) || (MAX_FILE_BYTES / 1024)) * 1024;
+const CEILING = (Number(process.env.READ_GUARD_SESSION_KB) || (SESSION_CEILING_BYTES / 1024)) * 1024;
+const SESSIONS_FILE = join(STATE, 'sessions.json');
+const LOG_FILE = join(STATE, 'read-guard.jsonl');
+const SESSION_TTL_MS = 12 * 3600 * 1000;
+let BLOCKLIST = {};
+try {
+  if (process.env.READ_GUARD_BLOCKLIST) BLOCKLIST = JSON.parse(readFileSync(process.env.READ_GUARD_BLOCKLIST, 'utf8'));
+} catch { /* unreadable blocklist: fail open */ }
+
+// Byte estimate from a line count: file average x lines, clamped to the file size.
+function estimateLines(full, lines) {
+  const content = readFileSync(full);
+  let nl = 1;
+  for (const b of content) if (b === 10) nl++;
+  return Math.min(content.length, Math.round((content.length / nl) * lines));
+}
+
+// Reads this tool call will bring into the main context: [{ file, estimate, narrow }]. Unreadable files are not counted.
+function reads(tool, ti, baseCwd) {
+  const out = [];
+  const add = (file, cwd, lines) => {
+    try {
+      if (typeof file !== 'string' || !file || isBinaryFile(file)) return;
+      const full = resolve(cwd, file);
+      const estimate = lines ? estimateLines(full, lines) : statSync(full).size;
+      out.push({ file: normPath(full), estimate, narrow: lines != null && lines <= CEILING_NARROW_LINES });
+    } catch { /* missing/unreadable */ }
+  };
+  if (tool === 'Read') {
+    if (ti.pages == null) add(ti.file_path, baseCwd, Number(ti.limit) > 0 ? Number(ti.limit) : null);
+  } else if (tool === 'Bash' || tool === 'PowerShell') {
+    for (const { file, relCwd } of shellDumpFiles(ti.command)) {
+      add(file, relCwd ? resolve(baseCwd, relCwd) : baseCwd, null);
+    }
+    for (const { file, lines } of sedRanges(ti.command)) add(file, baseCwd, lines);
+  }
+  return out;
+}
+
+// Above the ceiling, returns the first wide read (deny); otherwise adds to the running sum. Old sessions are pruned.
+function ceilingDecision(sid, list) {
+  if (!sid || list.length === 0) return null;
+  let record = {};
+  try { record = JSON.parse(readFileSync(SESSIONS_FILE, 'utf8')); } catch { /* first write */ }
+  const now = Date.now();
+  for (const [k, v] of Object.entries(record)) if (!(now - v.ts < SESSION_TTL_MS)) delete record[k];
+  const total = record[sid]?.bytes || 0;
+  const wide = total >= CEILING && list.find((o) => !o.narrow && o.estimate > CEILING_WIDE_BYTES);
+  if (wide) return { ...wide, total };
+  record[sid] = { bytes: total + list.reduce((t, o) => t + o.estimate, 0), ts: now };
+  mkdirSync(STATE, { recursive: true });
+  writeFileSync(SESSIONS_FILE, JSON.stringify(record));
+  return null;
+}
+
+function ceilingText({ file, estimate, total }) {
+  return [
+    `Context ceiling: ~${Math.round(total / 1024)} KB of reads already returned to the main context this session (ceiling ${Math.round(CEILING / 1024)} KB);`,
+    `${file} (~${Math.round(estimate / 1024)} KB) was not read.`,
+    "Hand this exploration to a subagent, e.g. Agent(subagent_type:'Explore'), so only a summary returns to the main context.",
+    `Narrow reads stay allowed: \`grep -n <pattern> <file>\`, \`sed -n 'A,Bp' <file>\` or Read with offset/limit (<=${CEILING_NARROW_LINES} lines).`,
+  ].join(' ');
+}
+
+function evaluateFile(file, baseCwd) {
+  if (typeof file !== 'string' || !file || isBinaryFile(file)) return null;
+  const full = resolve(baseCwd || process.cwd(), file);
+  const bytes = statSync(full).size;
+  const path = normPath(full);
+  const blocked = findBlocklistEntry(path, BLOCKLIST);
+  const allow = blocked ? bytes <= BLOCKLIST_BYTES : bytes <= MAX;
+  return { file: path, bytes, allow, hint: blocked?.hint || null };
+}
+
+function decide(input) {
+  const { tool_name: tool, tool_input: ti = {}, cwd } = input;
+  const baseCwd = cwd || process.cwd();
+  if (tool === 'Read') {
+    if (isNarrowRead(ti, NARROW_LIMIT_LINES)) return { file: normPath(ti.file_path), allow: true };
+    return evaluateFile(ti.file_path, baseCwd);
+  }
+  if (tool === 'Bash' || tool === 'PowerShell') {
+    const targets = shellDumpFiles(ti.command);
+    if (targets.length === 0) return null;
+    let lastAllow = null;
+    for (const { file, relCwd } of targets) {
+      const effectiveCwd = relCwd ? resolve(baseCwd, relCwd) : baseCwd;
+      try {
+        const result = evaluateFile(file, effectiveCwd);
+        if (!result) continue;
+        if (!result.allow) return result;
+        lastAllow = result;
+      } catch { /* missing file: try the next target */ }
+    }
+    return lastAllow;
+  }
+  return null;
+}
+
+function denyText({ file, bytes, hint }) {
+  return [
+    `Read guard: ${file} cannot be read whole (${Math.round(bytes / 1024)} KB, ~${Math.round(bytes / 4)} tokens).`,
+    hint ? `Policy (blocklist): ${hint}` : null,
+    `Narrow read: \`grep -n <pattern> <file>\` then Read with offset/limit (limit <=${NARROW_LIMIT_LINES}); for JSON,`,
+    "`node -e \"const d=require('<file>');console.log(JSON.stringify(d.<key>))\"`.",
+  ].filter(Boolean).join(' ');
+}
+
+// JSONL event log, trimmed to the last LOG_KEEP_LINES once it passes LOG_MAX_LINES. Fail open.
+function logEvent(event) {
+  try {
+    mkdirSync(STATE, { recursive: true });
+    appendFileSync(LOG_FILE, `${JSON.stringify(event)}\n`, 'utf8');
+    const all = readFileSync(LOG_FILE, 'utf8').split('\n').filter(Boolean);
+    if (all.length > LOG_MAX_LINES) writeFileSync(LOG_FILE, `${all.slice(-LOG_KEEP_LINES).join('\n')}\n`, 'utf8');
+  } catch { /* logging never breaks the hook */ }
+}
+
+try {
+  const input = JSON.parse(readFileSync(0, 'utf8'));
+  let d = decide(input);
+  let ceilingReason = null;
+  if (!d || d.allow) {
+    try {
+      const c = ceilingDecision(input.session_id, reads(input.tool_name, input.tool_input || {}, input.cwd || process.cwd()));
+      if (c) { d = { file: c.file, bytes: c.estimate, allow: false }; ceilingReason = ceilingText(c); }
+    } catch { /* ceiling error: fail open without touching the base rule */ }
+  }
+  if (d) {
+    logEvent({
+      ts: new Date().toISOString(),
+      tool: input.tool_name,
+      path: d.file,
+      bytes: d.bytes ?? null,
+      decision: d.allow ? 'allow' : 'deny',
+      ...(ceilingReason ? { reason: 'ceiling' } : {}),
+    });
+    if (!d.allow) {
+      process.stdout.write(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: ceilingReason || denyText(d),
+        },
+      }));
+    }
+  }
+} catch { /* fail open */ }
+process.exit(0);
