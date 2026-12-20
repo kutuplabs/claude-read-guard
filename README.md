@@ -53,6 +53,10 @@ node --test
 - Session totals expire after 12 hours; the event log keeps the last 1,500-2,000 lines.
 - Hook input and output follow the Claude Code hook contract at the time of writing; check the hooks documentation if a release changes it.
 
+## More from Kutup Labs
+
+Other tools: [github.com/kutuplabs](https://github.com/kutuplabs). Turkish finance and regulation data APIs: [apify.com/kutuplabs](https://apify.com/kutuplabs).
+
 ## License
 
 MIT
