@@ -1,5 +1,7 @@
 # claude-read-guard
 
+<img src="https://github.com/kutuplabs.png?size=96" width="48" alt="Kutup Labs"> **By Kutup Labs** · free and open source
+
 A [Claude Code](https://docs.claude.com/en/docs/claude-code/hooks) `PreToolUse` hook that keeps large files out of the context window.
 
 - **Whole-file guard.** `Read` of a file above 20 KB without a narrow `limit` (<= 500 lines) is denied. So is a bare dump in `Bash` / `PowerShell`: `cat X`, `type X`, `Get-Content X`, `gc X`, including chained forms such as `cd dir && cat X`. The deny message tells the model how to read narrowly instead (`grep -n`, `sed -n 'A,Bp'`, `Read` with `offset`/`limit`).
@@ -7,6 +9,14 @@ A [Claude Code](https://docs.claude.com/en/docs/claude-code/hooks) `PreToolUse` 
 - **Fail open.** Any error (bad input, missing file, unwritable state) means allow. Binary and image extensions are ignored.
 
 No dependencies. Node 18+.
+
+## Sample output
+
+What Claude Code receives when it tries to read a 39 KB file whole (real hook output, path shortened):
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Read guard: /tmp/demo/big.log cannot be read whole (39 KB, ~10000 tokens). Narrow read: `grep -n <pattern> <file>` then Read with offset/limit (limit <=500); ..."}}
+```
 
 ## Install
 
@@ -52,6 +62,12 @@ node --test
 - The session ceiling counts estimated bytes from file sizes, not real tokens, and does not see output of other tools.
 - Session totals expire after 12 hours; the event log keeps the last 1,500-2,000 lines.
 - Hook input and output follow the Claude Code hook contract at the time of writing; check the hooks documentation if a release changes it.
+
+## Price
+
+| Edition | Price |
+|---|---|
+| This repository (MIT) | Free |
 
 ## More from Kutup Labs
 
