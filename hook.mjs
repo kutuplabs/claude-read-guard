@@ -2,17 +2,18 @@
 // Claude Code PreToolUse hook. Denies whole-file reads of large files (Read without a narrow limit,
 // or a bare/chained `cat|type|Get-Content X` in Bash/PowerShell) and points to the narrow-read path.
 // Contract: deny = stdout {"hookSpecificOutput":{permissionDecision:"deny",...}} + exit 0; allow = silent exit 0.
-// It also sums, per session_id, the read bytes returned to the main context; once the sum passes the
+// It also sums, per session_id, the read bytes returned to the main context (subagent reads are not counted); once the sum passes the
 // session ceiling, reads estimated above 4 KB are denied and exploration is steered to a subagent.
 // Narrow reads (Read limit<=200, sed -n of <=200 lines, grep) and Edit/Write stay allowed.
+// Registered for SessionStart too, it resets that sum after a compaction, when the context is free again.
 // Every error fails open (allow): the hook must never lock the agent out.
 import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import {
   MAX_FILE_BYTES, BLOCKLIST_BYTES, NARROW_LIMIT_LINES, SESSION_CEILING_BYTES, CEILING_WIDE_BYTES,
   CEILING_NARROW_LINES, LOG_MAX_LINES, LOG_KEEP_LINES,
-  isBinaryFile, findBlocklistEntry, isNarrowRead, shellDumpFiles, normPath, sedRanges,
+  isBinaryFile, findBlocklistEntry, isNarrowRead, shellDumpFiles, normPath, sedRanges, shellPath,
 } from './lib/read-guard.mjs';
 
 const STATE = process.env.READ_GUARD_STATE_DIR || join(tmpdir(), 'claude-read-guard');
@@ -25,6 +26,9 @@ let BLOCKLIST = {};
 try {
   if (process.env.READ_GUARD_BLOCKLIST) BLOCKLIST = JSON.parse(readFileSync(process.env.READ_GUARD_BLOCKLIST, 'utf8'));
 } catch { /* unreadable blocklist: fail open */ }
+
+const SHELL = { platform: process.platform, home: homedir(), tmp: tmpdir() };
+const inShell = (cwd, relCwd, file) => resolve(cwd, shellPath(relCwd || '.', SHELL), shellPath(file, SHELL));
 
 // Byte estimate from a line count: file average x lines, clamped to the file size.
 function estimateLines(full, lines) {
@@ -49,9 +53,9 @@ function reads(tool, ti, baseCwd) {
     if (ti.pages == null) add(ti.file_path, baseCwd, Number(ti.limit) > 0 ? Number(ti.limit) : null);
   } else if (tool === 'Bash' || tool === 'PowerShell') {
     for (const { file, relCwd } of shellDumpFiles(ti.command)) {
-      add(file, relCwd ? resolve(baseCwd, relCwd) : baseCwd, null);
+      add(inShell(baseCwd, relCwd, file), baseCwd, null);
     }
-    for (const { file, lines } of sedRanges(ti.command)) add(file, baseCwd, lines);
+    for (const { file, lines } of sedRanges(ti.command)) add(inShell(baseCwd, null, file), baseCwd, lines);
   }
   return out;
 }
@@ -70,6 +74,13 @@ function ceilingDecision(sid, list) {
   mkdirSync(STATE, { recursive: true });
   writeFileSync(SESSIONS_FILE, JSON.stringify(record));
   return null;
+}
+
+// The context was just compacted: earlier reads no longer fill it, so the sum starts again.
+function resetSession(sid) {
+  const record = JSON.parse(readFileSync(SESSIONS_FILE, 'utf8'));
+  delete record[sid];
+  writeFileSync(SESSIONS_FILE, JSON.stringify(record));
 }
 
 function ceilingText({ file, estimate, total }) {
@@ -101,24 +112,28 @@ function decide(input) {
   if (tool === 'Bash' || tool === 'PowerShell') {
     const targets = shellDumpFiles(ti.command);
     if (targets.length === 0) return null;
-    let lastAllow = null;
+    const allowed = new Map();
     for (const { file, relCwd } of targets) {
-      const effectiveCwd = relCwd ? resolve(baseCwd, relCwd) : baseCwd;
       try {
-        const result = evaluateFile(file, effectiveCwd);
+        const result = evaluateFile(inShell(baseCwd, relCwd, file), baseCwd);
         if (!result) continue;
         if (!result.allow) return result;
-        lastAllow = result;
+        allowed.set(result.file, result);
       } catch { /* missing file: try the next target */ }
     }
-    return lastAllow;
+    // Each file is small enough on its own, but one command returns them all.
+    const list = [...allowed.values()];
+    const bytes = list.reduce((t, r) => t + r.bytes, 0);
+    if (list.length > 1 && bytes > MAX) return { file: list[0].file, count: list.length, bytes, allow: false };
+    return list.at(-1) || null;
   }
   return null;
 }
 
-function denyText({ file, bytes, hint }) {
+function denyText({ file, bytes, hint, count }) {
+  const what = count ? `${count} files (${file}, ...) cannot be dumped whole in one command` : `${file} cannot be read whole`;
   return [
-    `Read guard: ${file} cannot be read whole (${Math.round(bytes / 1024)} KB, ~${Math.round(bytes / 4)} tokens).`,
+    `Read guard: ${what} (${Math.round(bytes / 1024)} KB, ~${Math.round(bytes / 4)} tokens).`,
     hint ? `Policy (blocklist): ${hint}` : null,
     `Narrow read: \`grep -n <pattern> <file>\` then Read with offset/limit (limit <=${NARROW_LIMIT_LINES}); for JSON,`,
     "`node -e \"const d=require('<file>');console.log(JSON.stringify(d.<key>))\"`.",
@@ -137,9 +152,14 @@ function logEvent(event) {
 
 try {
   const input = JSON.parse(readFileSync(0, 'utf8'));
+  if (input.hook_event_name === 'SessionStart') {
+    if (input.source === 'compact') resetSession(input.session_id);
+    process.exit(0);
+  }
   let d = decide(input);
   let ceilingReason = null;
-  if (!d || d.allow) {
+  // A subagent shares the session_id but has its own context: only the main context has a ceiling.
+  if ((!d || d.allow) && !input.agent_id) {
     try {
       const c = ceilingDecision(input.session_id, reads(input.tool_name, input.tool_input || {}, input.cwd || process.cwd()));
       if (c) { d = { file: c.file, bytes: c.estimate, allow: false }; ceilingReason = ceilingText(c); }

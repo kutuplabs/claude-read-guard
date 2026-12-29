@@ -4,8 +4,8 @@
 
 A [Claude Code](https://docs.claude.com/en/docs/claude-code/hooks) `PreToolUse` hook that keeps large files out of the context window.
 
-- **Whole-file guard.** `Read` of a file above 20 KB without a narrow `limit` (<= 500 lines) is denied. So is a bare dump in `Bash` / `PowerShell`: `cat X`, `type X`, `Get-Content X`, `gc X`, including chained forms such as `cd dir && cat X`. The deny message tells the model how to read narrowly instead (`grep -n`, `sed -n 'A,Bp'`, `Read` with `offset`/`limit`).
-- **Session ceiling.** The hook sums the bytes each session reads. After 120 KB, any further read estimated above 4 KB is denied and the model is told to delegate exploration to a subagent. Reads of <= 200 lines, `grep`, and `Edit`/`Write` are never blocked.
+- **Whole-file guard.** `Read` of a file above 20 KB without a narrow `limit` (<= 500 lines) is denied. So is a bare dump in `Bash` / `PowerShell`, also when several smaller files add up to more than the limit: `cat X`, `cat A B`, `type X`, `Get-Content X`, `gc X`, including chained forms such as `cd dir && cat X`. The deny message tells the model how to read narrowly instead (`grep -n`, `sed -n 'A,Bp'`, `Read` with `offset`/`limit`).
+- **Session ceiling.** The hook sums the bytes each session reads. After 120 KB, any further read estimated above 4 KB is denied and the model is told to delegate exploration to a subagent. A subagent has its own context, so its reads are not counted and the ceiling does not apply to it; the whole-file guard does. The sum starts again after a compaction. Reads of <= 200 lines, `grep`, and `Edit`/`Write` are never blocked.
 - **Fail open.** Any error (bad input, missing file, unwritable state) means allow. Binary and image extensions are ignored.
 
 No dependencies. Node 18+.
@@ -20,7 +20,11 @@ What Claude Code receives when it tries to read a 39 KB file whole (real hook ou
 
 ## Install
 
-Clone or copy this folder, then add the hook to `.claude/settings.json` (project) or `~/.claude/settings.json` (user):
+```
+git clone https://github.com/kutuplabs/claude-read-guard
+```
+
+Then add the hook to `.claude/settings.json` (project) or `~/.claude/settings.json` (user). Replace `/path/to` with the full path of the folder; on Windows write it with forward slashes, e.g. `C:/tools/claude-read-guard/hook.mjs`. If the file already has a `hooks` section, merge the entries into it.
 
 ```json
 {
@@ -28,12 +32,20 @@ Clone or copy this folder, then add the hook to `.claude/settings.json` (project
     "PreToolUse": [
       {
         "matcher": "Read|Bash|PowerShell",
-        "hooks": [{ "type": "command", "command": "node /path/to/claude-read-guard/hook.mjs" }]
+        "hooks": [{ "type": "command", "command": "node \"/path/to/claude-read-guard/hook.mjs\"" }]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [{ "type": "command", "command": "node \"/path/to/claude-read-guard/hook.mjs\"" }]
       }
     ]
   }
 }
 ```
+
+To see it work, start a new session and ask Claude to read a file larger than 20 KB whole: the read is denied and Claude searches the file instead. The `SessionStart` entry only resets the session sum after a compaction.
 
 ## Configuration (environment variables)
 
@@ -58,7 +70,7 @@ node --test
 
 ## Limits
 
-- Shell parsing is a heuristic: it catches bare single-file dumps. Anything with a pipe, redirect, `$`, backtick or a limiting flag is let through, and other readers (`less`, `python -c`, `head -c 1000000`) are not detected.
+- Shell parsing is a heuristic: it catches bare file dumps. Anything with a pipe, a redirect other than dropping stderr, `$`, backtick or a limiting flag is let through, and other readers (`less`, `python -c`, `head -c 1000000`) are not detected.
 - The session ceiling counts estimated bytes from file sizes, not real tokens, and does not see output of other tools.
 - Session totals expire after 12 hours; the event log keeps the last 1,500-2,000 lines.
 - Hook input and output follow the Claude Code hook contract at the time of writing; check the hooks documentation if a release changes it.

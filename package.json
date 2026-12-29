@@ -1,6 +1,6 @@
 {
   "name": "claude-read-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Claude Code PreToolUse hook that blocks whole-file reads of large files and caps read bytes per session",
   "type": "module",
   "license": "MIT",

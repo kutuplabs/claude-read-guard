@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { shellDumpFiles, isNarrowRead, findBlocklistEntry } from '../lib/read-guard.mjs';
+import { shellDumpFiles, isNarrowRead, findBlocklistEntry, shellPath } from '../lib/read-guard.mjs';
 
 const HOOK = fileURLToPath(new URL('../hook.mjs', import.meta.url));
 const tmp = (name) => mkdtempSync(join(tmpdir(), name)).replaceAll('\\', '/');
@@ -108,4 +108,56 @@ test('hook: per-session ceiling denies wide reads once passed; narrow reads and 
   const sessions = JSON.parse(readFileSync(`${state}/sessions.json`, 'utf8'));
   assert.equal(sessions.B.bytes, 10000);
   assert.ok(sessions.A.bytes > 30000);
+});
+
+test('hook: a subagent is not blocked by the ceiling of the main context, nor counted in it', () => {
+  const dir = tmp('read-subagent-');
+  const mid = `${dir}/mid.txt`;
+  writeFileSync(mid, 'a'.repeat(10 * 1024));
+  writeFileSync(`${dir}/big.txt`, 'a'.repeat(25 * 1024));
+  const state = `${dir}/guard-state`;
+  const t = (extra) => run({ tool_name: 'Read', tool_input: { file_path: mid }, session_id: 'A', ...extra },
+    { READ_GUARD_STATE_DIR: state, READ_GUARD_MAX_KB: '20', READ_GUARD_SESSION_KB: '15', READ_GUARD_BLOCKLIST: '' });
+  t({}); t({});
+  assert.equal(denied(t({})), true);
+  const sum = () => JSON.parse(readFileSync(`${state}/sessions.json`, 'utf8')).A?.bytes;
+  const before = sum();
+  assert.equal(t({ agent_id: 'sub1', agent_type: 'Explore' }).stdout, '');
+  assert.equal(sum(), before);
+  assert.equal(denied(t({ agent_id: 'sub1', tool_input: { file_path: `${dir}/big.txt` } })), true); // whole-file guard still applies
+
+  // compaction frees the context: the sum starts again; a resume does not reset it
+  assert.equal(t({ hook_event_name: 'SessionStart', source: 'resume' }).stdout, '');
+  assert.equal(denied(t({})), true);
+  assert.equal(t({ hook_event_name: 'SessionStart', source: 'compact' }).stdout, '');
+  assert.equal(t({}).stdout, '');
+});
+
+test('hook: common ways to dump a file are caught; small dumps and limited ones are not', () => {
+  const dir = tmp('read dump-');
+  writeFileSync(`${dir}/big.txt`, 'x'.repeat(25 * 1024));
+  for (const n of ['a', 'b', 'c']) writeFileSync(`${dir}/${n}.txt`, 'x'.repeat(9 * 1024));
+  const h = (command) => run({ tool_name: 'Bash', cwd: dir, tool_input: { command } },
+    { READ_GUARD_STATE_DIR: `${dir}/state`, READ_GUARD_MAX_KB: '20', READ_GUARD_BLOCKLIST: '' });
+  const absolute = [`cat '${dir}/big.txt'`];
+  if (process.platform === 'win32') absolute.push(`cat '/${dir[0].toLowerCase()}${dir.slice(2)}/big.txt'`);
+  for (const c of ['cat -n big.txt', 'cat big.txt 2>/dev/null', 'cat big.txt 2>&1', 'cat a.txt big.txt', ...absolute]) {
+    assert.equal(denied(h(c)), true, c);
+  }
+  const several = h('cat a.txt b.txt c.txt');
+  assert.equal(denied(several), true);
+  assert.match(reason(several), /3 files .*27 KB/);
+  for (const c of ['cat a.txt b.txt', 'cat a.txt a.txt a.txt', 'cat big.txt > copy.txt', 'cat big.txt 2>/dev/null | head -5', 'cat missing.txt']) {
+    assert.equal(h(c).stdout, '', c);
+  }
+});
+
+test('shellPath: home and Git Bash paths', () => {
+  const win = { platform: 'win32', home: 'C:/Users/me', tmp: 'C:/Temp' };
+  assert.equal(shellPath('~/a.txt', win), 'C:/Users/me/a.txt');
+  assert.equal(shellPath('/d/x/a.txt', win), 'd:/x/a.txt');
+  assert.equal(shellPath('/tmp/a.txt', win), 'C:/Temp/a.txt');
+  assert.equal(shellPath('/data/a.txt', win), '/data/a.txt');
+  assert.equal(shellPath('/d/x/a.txt', { ...win, platform: 'linux' }), '/d/x/a.txt');
+  assert.equal(shellPath('a~b.txt', win), 'a~b.txt');
 });
