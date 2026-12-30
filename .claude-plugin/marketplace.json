@@ -1,0 +1,24 @@
+{
+  "name": "kutuplabs-read-guard",
+  "owner": {
+    "name": "Kutup Labs",
+    "url": "https://github.com/kutuplabs"
+  },
+  "metadata": {
+    "description": "Stops Claude Code from reading large files whole and caps how many bytes a session reads"
+  },
+  "plugins": [
+    {
+      "name": "read-guard",
+      "source": "./",
+      "description": "Stops Claude Code from reading large files whole and caps how many bytes a session reads",
+      "category": "productivity",
+      "keywords": [
+        "hooks",
+        "tokens",
+        "context-window",
+        "large-files"
+      ]
+    }
+  ]
+}

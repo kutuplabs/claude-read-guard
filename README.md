@@ -20,6 +20,20 @@ What Claude Code receives when it tries to read a 39 KB file whole (real hook ou
 
 ## Install
 
+In Claude Code 2.1.275 or later:
+
+```
+/plugin install read-guard --marketplace kutuplabs/claude-read-guard
+```
+
+From a terminal: `claude plugin install read-guard --marketplace kutuplabs/claude-read-guard`. Then start a new session. To remove it: `claude plugin uninstall read-guard`.
+
+To see it work, ask Claude to read a file larger than 20 KB whole: the read is denied and Claude searches the file instead.
+
+### Manual install
+
+Use this instead of the plugin, not together with it.
+
 ```
 git clone https://github.com/kutuplabs/claude-read-guard
 ```
@@ -45,7 +59,7 @@ Then add the hook to `.claude/settings.json` (project) or `~/.claude/settings.js
 }
 ```
 
-To see it work, start a new session and ask Claude to read a file larger than 20 KB whole: the read is denied and Claude searches the file instead. The `SessionStart` entry only resets the session sum after a compaction.
+Start a new session. The `SessionStart` entry only resets the session sum after a compaction.
 
 ## Configuration (environment variables)
 

@@ -1,0 +1,18 @@
+{
+  "name": "read-guard",
+  "version": "0.1.2",
+  "description": "Stops Claude Code from reading large files whole and caps how many bytes a session reads",
+  "author": {
+    "name": "Kutup Labs",
+    "url": "https://github.com/kutuplabs"
+  },
+  "homepage": "https://github.com/kutuplabs/claude-read-guard",
+  "repository": "https://github.com/kutuplabs/claude-read-guard",
+  "license": "MIT",
+  "keywords": [
+    "hooks",
+    "tokens",
+    "context-window",
+    "large-files"
+  ]
+}
