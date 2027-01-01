@@ -1,6 +1,6 @@
 {
   "name": "read-guard",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Stops Claude Code from reading large files whole and caps how many bytes a session reads",
   "author": {
     "name": "Kutup Labs",

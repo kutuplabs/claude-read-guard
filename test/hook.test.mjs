@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { shellDumpFiles, isNarrowRead, findBlocklistEntry, shellPath } from '../lib/read-guard.mjs';
+import { shellDumpFiles, isNarrowRead, rangeCounter, findBlocklistEntry, shellPath } from '../lib/read-guard.mjs';
 
 const HOOK = fileURLToPath(new URL('../hook.mjs', import.meta.url));
 const tmp = (name) => mkdtempSync(join(tmpdir(), name)).replaceAll('\\', '/');
@@ -40,7 +40,7 @@ test('hook: large whole-file reads are denied, narrow reads allowed, events logg
   const big = `${dir}/big.json`;
   const small = `${dir}/small.json`;
   mkdirSync(`${dir}/sub`);
-  writeFileSync(big, 'x'.repeat(25 * 1024));
+  writeFileSync(big, `${'x'.repeat(99)}\n`.repeat(256)); // 25 KB in 256 lines
   writeFileSync(`${dir}/sub/hidden.json`, 'y'.repeat(25 * 1024));
   writeFileSync(small, '{}');
   const listed = `${dir}/state/items.json`;
@@ -56,7 +56,7 @@ test('hook: large whole-file reads are denied, narrow reads allowed, events logg
   assert.match(reason(r), /25 KB.*grep -n/);
   for (const g of [
     { tool_name: 'Read', tool_input: { file_path: big, offset: 1, limit: 50 } },
-    { tool_name: 'Read', tool_input: { file_path: big, offset: 1, limit: 500 } },
+    { tool_name: 'Read', tool_input: { file_path: big, offset: 1, limit: 200 } },
     { tool_name: 'Read', tool_input: { file_path: small } },
     { tool_name: 'Bash', tool_input: { command: `grep x ${big}` } },
     { tool_name: 'Bash', tool_input: { command: `cat ${big} | head -5` } },
@@ -70,9 +70,9 @@ test('hook: large whole-file reads are denied, narrow reads allowed, events logg
   const events = readFileSync(`${state}/read-guard.jsonl`, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(events.map((e) => e.decision), ['deny', 'allow', 'allow', 'allow', 'deny', 'deny']);
   assert.equal(events[0].tool, 'Read');
-  assert.equal(events[0].bytes, 25 * 1024);
+  assert.equal(events[0].bytes, 25600);
 
-  // escapes: limit > 500, offset without limit, cd && cat, chained ;, blocklisted file > 8 KB
+  // escapes: limit that covers the file, offset without limit, cd && cat, chained ;, blocklisted file > 8 KB
   assert.equal(denied(h({ tool_name: 'Read', tool_input: { file_path: big, offset: 1, limit: 100000 } })), true);
   assert.equal(denied(h({ tool_name: 'Read', tool_input: { file_path: big, offset: 1 } })), true);
   assert.equal(denied(h({ tool_name: 'Bash', cwd: dir, tool_input: { command: 'cd sub && cat hidden.json' } })), true);
@@ -80,6 +80,39 @@ test('hook: large whole-file reads are denied, narrow reads allowed, events logg
   const b = h({ tool_name: 'Read', tool_input: { file_path: listed } });
   assert.equal(denied(b), true);
   assert.match(reason(b), /query one item by id instead/);
+});
+
+test('rangeCounter: bytes of a line range, across chunk borders', () => {
+  const count = (o, text, size = 3) => { const c = rangeCounter(o), b = Buffer.from(text); for (let i = 0; i < b.length; i += size) if (c.push(b.subarray(i, i + size))) break; return c.result(); };
+  const text = 'aaaa\nbb\ncccccc\nd';
+  assert.deepEqual(count({}, text), { bytes: 16, fits: 3, over: false });
+  assert.deepEqual(count({ offset: 2, limit: 2 }, text), { bytes: 10, fits: 2, over: false });
+  assert.deepEqual(count({ offset: 4 }, text), { bytes: 1, fits: 0, over: false });
+  assert.deepEqual(count({ offset: 9 }, text), { bytes: 0, fits: 0, over: false });
+  const o = count({ max: 9 }, text);
+  assert.deepEqual([o.fits, o.over], [2, true]);
+});
+
+test('hook: a Read range is judged by its bytes, not by its line count', () => {
+  const dir = tmp('read-range-');
+  const wide = `${dir}/wide.md`; // 60 lines of 600 bytes = 35 KB
+  writeFileSync(wide, `${'w'.repeat(599)}\n`.repeat(60));
+  writeFileSync(`${dir}/one-line.js`, 'm'.repeat(30 * 1024));
+  const long = `${dir}/long.txt`; // 3000 short lines = 29 KB
+  writeFileSync(long, 'short row\n'.repeat(3000));
+  const h = (ti) => run({ tool_name: 'Read', tool_input: ti }, { READ_GUARD_STATE_DIR: `${dir}/state`, READ_GUARD_MAX_KB: '20', READ_GUARD_BLOCKLIST: '' });
+  const r = h({ file_path: wide, limit: 60 });
+  assert.equal(denied(r), true);
+  const n = Number(/From line 1, limit <=(\d+) /.exec(reason(r))[1]);
+  assert.equal(n, 34);
+  assert.equal(h({ file_path: wide, limit: n }).stdout, ''); // the suggested limit works
+  assert.equal(denied(h({ file_path: wide, limit: n + 1 })), true);
+  assert.match(reason(h({ file_path: wide })), /cannot be read whole/);
+  assert.doesNotMatch(reason(h({ file_path: wide })), /stays within/); // the exact number here makes the model read up to the limit
+  assert.equal(h({ file_path: wide, offset: 40 }).stdout, ''); // the rest of the file is small
+  assert.equal(denied(h({ file_path: wide, offset: 2 })), true);
+  assert.equal(h({ file_path: long, offset: 1, limit: 1500 }).stdout, ''); // many short lines
+  assert.match(reason(h({ file_path: `${dir}/one-line.js`, limit: 1 })), /Line 1 alone is over 20 KB/);
 });
 
 test('hook: per-session ceiling denies wide reads once passed; narrow reads and other sessions stay free', () => {

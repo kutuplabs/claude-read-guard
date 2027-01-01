@@ -1,19 +1,19 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook. Denies whole-file reads of large files (Read without a narrow limit,
-// or a bare/chained `cat|type|Get-Content X` in Bash/PowerShell) and points to the narrow-read path.
+// Claude Code PreToolUse hook. Denies reads that would return a large amount of text (Read of a whole large file or of a
+// range above the limit, or a bare/chained `cat|type|Get-Content X` in Bash/PowerShell) and points to the narrow-read path.
 // Contract: deny = stdout {"hookSpecificOutput":{permissionDecision:"deny",...}} + exit 0; allow = silent exit 0.
 // It also sums, per session_id, the read bytes returned to the main context (subagent reads are not counted); once the sum passes the
 // session ceiling, reads estimated above 4 KB are denied and exploration is steered to a subagent.
 // Narrow reads (Read limit<=200, sed -n of <=200 lines, grep) and Edit/Write stay allowed.
 // Registered for SessionStart too, it resets that sum after a compaction, when the context is free again.
 // Every error fails open (allow): the hook must never lock the agent out.
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import {
   MAX_FILE_BYTES, BLOCKLIST_BYTES, NARROW_LIMIT_LINES, SESSION_CEILING_BYTES, CEILING_WIDE_BYTES,
   CEILING_NARROW_LINES, LOG_MAX_LINES, LOG_KEEP_LINES,
-  isBinaryFile, findBlocklistEntry, isNarrowRead, shellDumpFiles, normPath, sedRanges, shellPath,
+  isBinaryFile, findBlocklistEntry, isNarrowRead, rangeCounter, shellDumpFiles, normPath, sedRanges, shellPath,
 } from './lib/read-guard.mjs';
 
 const STATE = process.env.READ_GUARD_STATE_DIR || join(tmpdir(), 'claude-read-guard');
@@ -38,19 +38,32 @@ function estimateLines(full, lines) {
   return Math.min(content.length, Math.round((content.length / nl) * lines));
 }
 
+// Real size of a Read range: { bytes, fits, over }. Stops as soon as the range is complete or passes `max`.
+function scanRange(full, { offset, limit }, max) {
+  const counter = rangeCounter({ offset, limit, max });
+  const fd = openSync(full, 'r');
+  try {
+    const chunk = Buffer.alloc(64 * 1024);
+    for (let n; (n = readSync(fd, chunk, 0, chunk.length, null)) > 0;) if (counter.push(chunk.subarray(0, n))) break;
+  } finally { closeSync(fd); }
+  return counter.result();
+}
+
+const isRange = (ti) => Number(ti.offset) > 1 || Number(ti.limit) > 0;
+
 // Reads this tool call will bring into the main context: [{ file, estimate, narrow }]. Unreadable files are not counted.
 function reads(tool, ti, baseCwd) {
   const out = [];
-  const add = (file, cwd, lines) => {
+  const add = (file, cwd, lines, range) => {
     try {
       if (typeof file !== 'string' || !file || isBinaryFile(file)) return;
       const full = resolve(cwd, file);
-      const estimate = lines ? estimateLines(full, lines) : statSync(full).size;
+      const estimate = range ? scanRange(full, range, Infinity).bytes : lines ? estimateLines(full, lines) : statSync(full).size;
       out.push({ file: normPath(full), estimate, narrow: lines != null && lines <= CEILING_NARROW_LINES });
     } catch { /* missing/unreadable */ }
   };
   if (tool === 'Read') {
-    if (ti.pages == null) add(ti.file_path, baseCwd, Number(ti.limit) > 0 ? Number(ti.limit) : null);
+    if (ti.pages == null) add(ti.file_path, baseCwd, Number(ti.limit) > 0 ? Number(ti.limit) : null, isRange(ti) ? ti : null);
   } else if (tool === 'Bash' || tool === 'PowerShell') {
     for (const { file, relCwd } of shellDumpFiles(ti.command)) {
       add(inShell(baseCwd, relCwd, file), baseCwd, null);
@@ -102,12 +115,24 @@ function evaluateFile(file, baseCwd) {
   return { file: path, bytes, allow, hint: blocked?.hint || null };
 }
 
+// A Read call is judged by the bytes it would return, not by its line count: 60 long lines can be 30 KB.
+function evaluateRead(ti, baseCwd) {
+  if (ti.pages != null) return { file: normPath(ti.file_path), allow: true };
+  const whole = evaluateFile(ti.file_path, baseCwd);
+  if (!whole || whole.allow) return whole;
+  if (whole.hint && !isNarrowRead(ti, NARROW_LIMIT_LINES)) return whole;
+  const full = resolve(baseCwd, ti.file_path);
+  const range = isRange(ti) ? ti : {};
+  const { fits, over } = scanRange(full, range, MAX);
+  if (!over) return { ...whole, allow: true };
+  return { ...whole, fits, from: Math.max(1, Number(range.offset) || 1), range: isRange(ti) };
+}
+
 function decide(input) {
   const { tool_name: tool, tool_input: ti = {}, cwd } = input;
   const baseCwd = cwd || process.cwd();
   if (tool === 'Read') {
-    if (isNarrowRead(ti, NARROW_LIMIT_LINES)) return { file: normPath(ti.file_path), allow: true };
-    return evaluateFile(ti.file_path, baseCwd);
+    return evaluateRead(ti, baseCwd);
   }
   if (tool === 'Bash' || tool === 'PowerShell') {
     const targets = shellDumpFiles(ti.command);
@@ -130,13 +155,20 @@ function decide(input) {
   return null;
 }
 
-function denyText({ file, bytes, hint, count }) {
+function denyText({ file, bytes, hint, count, fits, from, range }) {
+  const kb = Math.round(MAX / 1024);
+  // Only a denied range gets the exact number: on a whole-file deny it makes the model read right up to the limit.
+  const size = fits === 0
+    ? `Line ${from} alone is over ${kb} KB: use \`grep -o\` or \`sed -n '${from}p' <file> | cut -c1-2000\`.`
+    : fits && range ? `From line ${from}, limit <=${fits} stays within ${kb} KB.` : null;
+  if (range) return [`Read guard: this range of ${file} is over ${kb} KB and was not read.`, size, 'Or find the lines first: `grep -n <pattern> <file>`.'].join(' ');
   const what = count ? `${count} files (${file}, ...) cannot be dumped whole in one command` : `${file} cannot be read whole`;
   return [
     `Read guard: ${what} (${Math.round(bytes / 1024)} KB, ~${Math.round(bytes / 4)} tokens).`,
     hint ? `Policy (blocklist): ${hint}` : null,
     `Narrow read: \`grep -n <pattern> <file>\` then Read with offset/limit (limit <=${NARROW_LIMIT_LINES}); for JSON,`,
     "`node -e \"const d=require('<file>');console.log(JSON.stringify(d.<key>))\"`.",
+    size,
   ].filter(Boolean).join(' ');
 }
 

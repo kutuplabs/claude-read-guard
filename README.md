@@ -4,8 +4,8 @@
 
 A [Claude Code](https://docs.claude.com/en/docs/claude-code/hooks) `PreToolUse` hook that keeps large files out of the context window.
 
-- **Whole-file guard.** `Read` of a file above 20 KB without a narrow `limit` (<= 500 lines) is denied. So is a bare dump in `Bash` / `PowerShell`, also when several smaller files add up to more than the limit: `cat X`, `cat A B`, `type X`, `Get-Content X`, `gc X`, including chained forms such as `cd dir && cat X`. The deny message tells the model how to read narrowly instead (`grep -n`, `sed -n 'A,Bp'`, `Read` with `offset`/`limit`).
-- **Session ceiling.** The hook sums the bytes each session reads. After 120 KB, any further read estimated above 4 KB is denied and the model is told to delegate exploration to a subagent. A subagent has its own context, so its reads are not counted and the ceiling does not apply to it; the whole-file guard does. The sum starts again after a compaction. Reads of <= 200 lines, `grep`, and `Edit`/`Write` are never blocked.
+- **Whole-file guard.** A `Read` that would return more than 20 KB is denied, for a whole file and for an `offset`/`limit` range alike: 60 long lines can be 30 KB. So is a bare dump in `Bash` / `PowerShell`, also when several smaller files add up to more than the limit: `cat X`, `cat A B`, `type X`, `Get-Content X`, `gc X`, including chained forms such as `cd dir && cat X`. The deny message tells the model how to read narrowly instead (`grep -n`, `sed -n 'A,Bp'`, `Read` with `offset`/`limit`).
+- **Session ceiling.** The hook sums the bytes each session reads. After 120 KB, any further read estimated above 4 KB is denied and the model is told to delegate exploration to a subagent. A subagent has its own context, so its reads are not counted and the ceiling does not apply to it; the whole-file guard does. The sum starts again after a compaction. The ceiling never blocks reads of <= 200 lines, `grep`, or `Edit`/`Write`.
 - **Fail open.** Any error (bad input, missing file, unwritable state) means allow. Binary and image extensions are ignored.
 
 No dependencies. Node 18+.
@@ -31,6 +31,8 @@ It depends on the task. I ran four tasks with and without the plugin, 8 runs eac
 
 So it helps when Claude would load a big file to use a small part of it. It does nothing when Claude searches anyway, and it costs about 11% more when you really need the whole file, because the read is split into parts. It also takes a few more turns: three of the four tasks took 2 to 5 seconds longer.
 
+The table was measured with 0.1.3, which counted lines: any range of up to 500 lines passed. Since 0.1.4 the size of the range counts. In 2,131 such reads from my own sessions, 51 returned more than 20 KB and made up 20% of the text; those are now denied. When Claude was asked to read 400 lines of a 49 KB README with long lines at once, 0.1.4 denied it, and Claude read a smaller part and searched: $0.172 -> $0.135, but 10 seconds instead of 5 (3 runs each, all answers correct). On four other tasks, two of them like those in the table, both versions cost the same within 5% (4 or 5 runs each).
+
 Claude Code has its own read limits, but they are much higher: in 2.1.354 a 50 KB file is still read whole.
 
 ## Examples
@@ -39,7 +41,7 @@ Nothing to call; it works in the background. Prompts where you will see it act, 
 
 - "Explain how `src/parser.js` handles comments." The whole-file read is denied, Claude searches and reads that part.
 - "Show me what is in `server.log`." `cat server.log` is denied, Claude looks at a slice.
-- "Read `src/parser.js` completely and list every function." Claude reads it in parts of up to 500 lines.
+- "Read `src/parser.js` completely and list every function." Claude reads it in parts of up to 20 KB.
 
 ## Install
 
@@ -88,10 +90,10 @@ Start a new session. The `SessionStart` entry only resets the session sum after 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `READ_GUARD_MAX_KB` | `20` | Largest file that may be read whole |
+| `READ_GUARD_MAX_KB` | `20` | Largest amount one `Read` or shell dump may return |
 | `READ_GUARD_SESSION_KB` | `120` | Read bytes per session before wide reads are denied |
 | `READ_GUARD_STATE_DIR` | `<os tmpdir>/claude-read-guard` | Where `sessions.json` and the `read-guard.jsonl` event log live |
-| `READ_GUARD_BLOCKLIST` | unset | Path to a JSON file `{ "<path suffix>": "<hint>" }`; matching files get a stricter 8 KB limit and the hint is shown on deny |
+| `READ_GUARD_BLOCKLIST` | unset | Path to a JSON file `{ "<path suffix>": "<hint>" }`; matching files above 8 KB are only read with a `limit` of up to 500 lines, and the hint is shown on deny |
 
 Blocklist example:
 
